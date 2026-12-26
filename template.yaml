@@ -1,0 +1,171 @@
+# Author: David Ralph
+# Tools: Anthropic. (2026). Claude (Opus 5.5) [LLM]. https://claude.ai
+# Note: AI utilised for logic scaffolding and structural prototyping.
+# Final implementation, refactoring, and debugging performed by the author.
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: cct - file analysis API
+
+Parameters:
+  ModelId:
+    Type: String
+    Default: anthropic.claude-haiku-5-5
+    Description: Claude model ID on Amazon Bedrock used for summaries (Haiku is the cheapest)
+  VideoModelId:
+    Type: String
+    Default: us.amazon.nova-2-lite-v1:0
+    Description: Nova model or inference profile ID used to describe video (Nova 2 Lite has no in-Region endpoint in us-east-1)
+  AlertEmail:
+    Type: String
+    Description: Email address for the monthly cost alert
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 5
+    Description: Monthly AWS spend that triggers the alert email (alert only, nothing is stopped)
+
+Resources:
+  AnalyzeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: dist/
+      Handler: handler.handler
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 2
+
+      Timeout: 900
+      Environment:
+        Variables:
+          MODEL_ID: !Ref ModelId
+          VIDEO_MODEL_ID: !Ref VideoModelId
+
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - !Sub https://${SiteDistribution.DomainName}
+          AllowMethods: [POST]
+          AllowHeaders: [content-type]
+          MaxAge: 3600
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rekognition:DetectLabels
+                - rekognition:DetectModerationLabels
+                - rekognition:DetectFaces
+                - textract:DetectDocumentText
+                - textract:AnalyzeDocument
+                - comprehend:DetectDominantLanguage
+                - comprehend:DetectSentiment
+                - comprehend:DetectEntities
+                - comprehend:DetectKeyPhrases
+                - comprehend:DetectPiiEntities
+                - comprehend:DetectToxicContent
+                - transcribe:StartStreamTranscription
+                - translate:TranslateText
+                - geo-places:ReverseGeocode
+                - geo-places:SearchNearby
+              Resource: '*'
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: '*'
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: '*'
+
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-site
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${SiteBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}
+
+  CostAlert:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AWS::StackName}-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  ApiUrl:
+    Description: File analysis endpoint
+    Value: !GetAtt AnalyzeFunctionUrl.FunctionUrl
+  SiteUrl:
+    Description: UI
+    Value: !Sub https://${SiteDistribution.DomainName}
+  SiteBucket:
+    Description: Bucket the UI is uploaded to
+    Value: !Ref SiteBucket
+  SiteDistributionId:
+    Description: CloudFront distribution serving the UI
+    Value: !Ref SiteDistribution
